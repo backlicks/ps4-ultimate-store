@@ -5,6 +5,7 @@ import hmac
 import secrets
 import sqlite3
 import urllib.request
+import urllib.error
 import logging
 
 from pathlib import Path
@@ -15,6 +16,58 @@ from urllib.parse import urlparse
 from flask import Flask, request, jsonify, g, session, send_from_directory 
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
+
+# ==========================================
+# SUPABASE TORRENTS STORAGE
+# ==========================================
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
+
+
+def supabase_request(method, params="", payload=None):
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError("Supabase environment variables are missing")
+
+    url = f"{SUPABASE_URL}/rest/v1/torrents"
+
+    if params:
+        url += "?" + params
+
+    body = None
+
+    if payload is not None:
+        body = json.dumps(
+            payload,
+            ensure_ascii=False
+        ).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Prefer": "return=representation"
+        },
+        method=method
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            result = response.read().decode("utf-8")
+            return json.loads(result) if result else []
+
+    except urllib.error.HTTPError as error:
+        details = error.read().decode("utf-8", errors="replace")
+        logging.error(
+            "Supabase error: status=%s response=%s",
+            error.code,
+            details[:1000]
+        )
+        raise RuntimeError("Supabase database request failed") from error
 
 
 # ==========================================
@@ -1623,33 +1676,48 @@ def torrent_item(row):
 
 @app.route("/api/torrents", methods=["GET"])
 def get_torrents():
-    rows = db().execute("""
-        SELECT * FROM torrents
-        ORDER BY id DESC
-    """).fetchall()
+    try:
+        rows = supabase_request(
+            "GET",
+            "select=*&order=id.desc"
+        )
 
-    return jsonify({
-        "torrents": [
-            torrent_item(row)
-            for row in rows
-        ]
-    })
+        return jsonify({
+            "torrents": [
+                torrent_item(row)
+                for row in rows
+            ]
+        })
 
+    except Exception:
+        logging.exception("Failed to load torrents")
+        return response_error(
+            "Не удалось загрузить торренты",
+            503
+        )
 
 @app.route("/api/admin/torrents", methods=["GET"])
 @require_roles("owner", "admin", "torrent_manager")
 def admin_torrents():
-    rows = db().execute("""
-        SELECT * FROM torrents
-        ORDER BY id DESC
-    """).fetchall()
+    try:
+        rows = supabase_request(
+            "GET",
+            "select=*&order=id.desc"
+        )
 
-    return jsonify({
-        "torrents": [
-            torrent_item(row)
-            for row in rows
-        ]
-    })
+        return jsonify({
+            "torrents": [
+                torrent_item(row)
+                for row in rows
+            ]
+        })
+
+    except Exception:
+        logging.exception("Failed to load admin torrents")
+        return response_error(
+            "Не удалось загрузить торренты",
+            503
+        )
 
 
 @app.route("/api/admin/torrents", methods=["POST"])
@@ -1660,101 +1728,111 @@ def add_torrent():
 
     try:
         values = torrent_payload(data)
+
+        payload = {
+            "title": values[0],
+            "description": values[1],
+            "category": values[2],
+            "version": values[3],
+            "size": values[4],
+            "platform": values[5],
+            "cover_url": values[6],
+            "download_url": values[7],
+            "magnet_url": values[8],
+            "rights_confirmed": values[9]
+        }
+
+        rows = supabase_request(
+            "POST",
+            payload=payload
+        )
+
+        if not rows:
+            raise RuntimeError("Supabase returned no inserted row")
+
+        return jsonify({
+            "success": True,
+            "torrent": torrent_item(rows[0])
+        }), 201
+
     except ValueError as error:
         return response_error(str(error))
 
-    cursor = db().execute("""
-        INSERT INTO torrents (
-            title,
-            description,
-            category,
-            version,
-            size,
-            platform,
-            cover_url,
-            download_url,
-            magnet_url,
-            rights_confirmed
+    except Exception:
+        logging.exception("Failed to add torrent")
+        return response_error(
+            "Не удалось добавить раздачу",
+            503
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, values)
-
-    db().commit()
-
-    row = db().execute(
-        "SELECT * FROM torrents WHERE id = ?",
-        (cursor.lastrowid,)
-    ).fetchone()
-
-    return jsonify({
-        "success": True,
-        "torrent": torrent_item(row)
-    }), 201
 
 
 @app.route("/api/admin/torrents/<int:torrent_id>", methods=["PATCH"])
 @require_csrf
 @require_roles("owner", "admin", "torrent_manager")
 def update_torrent(torrent_id):
-    exists = db().execute(
-        "SELECT id FROM torrents WHERE id = ?",
-        (torrent_id,)
-    ).fetchone()
-
-    if not exists:
-        return response_error("Раздача не найдена", 404)
-
     data = request.get_json(silent=True) or {}
 
     try:
         values = torrent_payload(data)
+
+        payload = {
+            "title": values[0],
+            "description": values[1],
+            "category": values[2],
+            "version": values[3],
+            "size": values[4],
+            "platform": values[5],
+            "cover_url": values[6],
+            "download_url": values[7],
+            "magnet_url": values[8],
+            "rights_confirmed": values[9]
+        }
+
+        rows = supabase_request(
+            "PATCH",
+            f"id=eq.{torrent_id}",
+            payload
+        )
+
+        if not rows:
+            return response_error("Раздача не найдена", 404)
+
+        return jsonify({
+            "success": True,
+            "torrent": torrent_item(rows[0])
+        })
+
     except ValueError as error:
         return response_error(str(error))
 
-    db().execute("""
-        UPDATE torrents SET
-            title = ?,
-            description = ?,
-            category = ?,
-            version = ?,
-            size = ?,
-            platform = ?,
-            cover_url = ?,
-            download_url = ?,
-            magnet_url = ?,
-            rights_confirmed = ?
-        WHERE id = ?
-    """, values + (torrent_id,))
-
-    db().commit()
-
-    row = db().execute(
-        "SELECT * FROM torrents WHERE id = ?",
-        (torrent_id,)
-    ).fetchone()
-
-    return jsonify({
-        "success": True,
-        "torrent": torrent_item(row)
-    })
-
+    except Exception:
+        logging.exception("Failed to update torrent")
+        return response_error(
+            "Не удалось обновить раздачу",
+            503
+        )
 
 @app.route("/api/admin/torrents/<int:torrent_id>", methods=["DELETE"])
 @require_csrf
 @require_roles("owner", "admin", "torrent_manager")
 def delete_torrent(torrent_id):
-    cursor = db().execute(
-        "DELETE FROM torrents WHERE id = ?",
-        (torrent_id,)
-    )
+    try:
+        rows = supabase_request(
+            "DELETE",
+            f"id=eq.{torrent_id}"
+        )
 
-    db().commit()
+        if not rows:
+            return response_error("Раздача не найдена", 404)
 
-    if cursor.rowcount == 0:
-        return response_error("Раздача не найдена", 404)
+        return jsonify({"success": True})
 
-    return jsonify({"success": True})
-
+    except Exception:
+        logging.exception("Failed to delete torrent")
+        return response_error(
+            "Не удалось удалить раздачу",
+            503
+        )
 
 # ==========================================
 # SUPPORT CATEGORIES
