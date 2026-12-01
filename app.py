@@ -1637,7 +1637,7 @@ def get_torrents():
 
 
 @app.route("/api/admin/torrents", methods=["GET"])
-@require_roles("owner", "admin")
+@require_roles("owner", "admin", "torrent_manager")
 def admin_torrents():
     rows = db().execute("""
         SELECT * FROM torrents
@@ -1654,7 +1654,7 @@ def admin_torrents():
 
 @app.route("/api/admin/torrents", methods=["POST"])
 @require_csrf
-@require_roles("owner", "admin")
+@require_roles("owner", "admin", "torrent_manager")
 def add_torrent():
     data = request.get_json(silent=True) or {}
 
@@ -1694,7 +1694,7 @@ def add_torrent():
 
 @app.route("/api/admin/torrents/<int:torrent_id>", methods=["PATCH"])
 @require_csrf
-@require_roles("owner", "admin")
+@require_roles("owner", "admin", "torrent_manager")
 def update_torrent(torrent_id):
     exists = db().execute(
         "SELECT id FROM torrents WHERE id = ?",
@@ -1741,7 +1741,7 @@ def update_torrent(torrent_id):
 
 @app.route("/api/admin/torrents/<int:torrent_id>", methods=["DELETE"])
 @require_csrf
-@require_roles("owner", "admin")
+@require_roles("owner", "admin", "torrent_manager")
 def delete_torrent(torrent_id):
     cursor = db().execute(
         "DELETE FROM torrents WHERE id = ?",
