@@ -2182,11 +2182,10 @@ def bot_update_ticket(ticket_id):
 
 @app.route("/", methods=["GET"])
 def index():
-    return jsonify({
-        "name": "PS4 ULTIMATE STORE",
-        "version": "1.0.3",
-        "status": "online"
-    })
+    return send_from_directory(
+        os.path.dirname(os.path.abspath(__file__)),
+        "index.html"
+    )
 
 
 @app.route("/health", methods=["GET"])
