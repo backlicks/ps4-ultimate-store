@@ -35,7 +35,7 @@ DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 FRONTEND_ORIGIN = os.getenv(
     "FRONTEND_ORIGIN",
-    "https://ps4-ultimate-store-frontend.onrender.com"
+    "https://ps4-ultimate-store-db.onrender.com"
 ).strip().rstrip("/")
 
 SECRET_KEY = os.getenv("SECRET_KEY")
