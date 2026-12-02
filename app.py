@@ -9,38 +9,43 @@ import urllib.error
 import logging
 
 from pathlib import Path
-from datetime import timedelta
+from datetime import timedelta, datetime, timezone
 from functools import wraps
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 
 from flask import Flask, request, jsonify, g, session, send_from_directory 
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
 
 # ==========================================
-# SUPABASE TORRENTS STORAGE
+# SUPABASE STORAGE
 # ==========================================
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 
+SUPABASE_TABLES = {
+    "torrents",
+    "users",
+    "support_tickets",
+    "support_messages",
+}
 
-def supabase_request(method, params="", payload=None):
+
+def supabase_table_request(table, method, params="", payload=None):
     if not SUPABASE_URL or not SUPABASE_KEY:
         raise RuntimeError("Supabase environment variables are missing")
 
-    url = f"{SUPABASE_URL}/rest/v1/torrents"
+    if table not in SUPABASE_TABLES:
+        raise ValueError("Unsupported Supabase table")
 
+    url = f"{SUPABASE_URL}/rest/v1/{table}"
     if params:
         url += "?" + params
 
     body = None
-
     if payload is not None:
-        body = json.dumps(
-            payload,
-            ensure_ascii=False
-        ).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     req = urllib.request.Request(
         url,
@@ -63,11 +68,63 @@ def supabase_request(method, params="", payload=None):
     except urllib.error.HTTPError as error:
         details = error.read().decode("utf-8", errors="replace")
         logging.error(
-            "Supabase error: status=%s response=%s",
+            "Supabase error: table=%s status=%s response=%s",
+            table,
             error.code,
             details[:1000]
         )
         raise RuntimeError("Supabase database request failed") from error
+
+
+def supabase_request(method, params="", payload=None):
+    # Совместимость с существующими маршрутами раздач.
+    return supabase_table_request(
+        "torrents",
+        method,
+        params=params,
+        payload=payload
+    )
+
+
+def supabase_rpc(function_name, payload=None):
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError("Supabase environment variables are missing")
+
+    if function_name != "ps4_store_sync_sequences":
+        raise ValueError("Unsupported Supabase RPC")
+
+    url = f"{SUPABASE_URL}/rest/v1/rpc/{function_name}"
+    body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+        },
+        method="POST"
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            result = response.read().decode("utf-8")
+            return json.loads(result) if result else None
+    except urllib.error.HTTPError as error:
+        details = error.read().decode("utf-8", errors="replace")
+        logging.error(
+            "Supabase RPC error: function=%s status=%s response=%s",
+            function_name,
+            error.code,
+            details[:1000]
+        )
+        raise RuntimeError("Supabase sequence synchronization failed") from error
+
+
+def utc_timestamp():
+    return datetime.now(timezone.utc).isoformat()
 
 
 # ==========================================
@@ -804,44 +861,113 @@ def seed_catalog():
 # ==========================================
 
 def create_bootstrap_user(username_env, password_env, role):
-    username = os.getenv(username_env)
-    password = os.getenv(password_env)
+    username = os.getenv(username_env, "").strip()
+    password = os.getenv(password_env, "")
 
     if not username or not password:
         return
 
     if len(password) < 12:
-        print(
-            f"WARNING: {username_env} password must be at least 12 characters."
+        logging.warning(
+            "%s password must be at least 12 characters.",
+            username_env
         )
         return
 
-    connection = sqlite3.connect(DB_PATH)
+    # Если аккаунт уже существует, не меняем его пароль или роль.
+    rows = supabase_table_request(
+        "users",
+        "GET",
+        "select=id&username=eq." + quote(username, safe="") + "&limit=1"
+    )
+    if rows:
+        return
+
+    supabase_table_request(
+        "users",
+        "POST",
+        payload={
+            "username": username,
+            "password_hash": generate_password_hash(password),
+            "role": role,
+            "is_banned": 0,
+            "avatar": "🎮"
+        }
+    )
+
+
+def migrate_sqlite_accounts_and_support():
+    """
+    Однократный перенос старых аккаунтов и обращений из SQLite.
+    Перенос выполняется только если Supabase users ещё пустая.
+    Существующие записи Supabase не перезаписываются.
+    """
+    remote_users = supabase_table_request(
+        "users",
+        "GET",
+        "select=id&limit=1"
+    )
+    if remote_users:
+        logging.info(
+            "Supabase users is not empty; legacy SQLite migration skipped."
+        )
+        return
+
+    connection = sqlite3.connect(DB_PATH, timeout=20)
+    connection.row_factory = sqlite3.Row
 
     try:
-        exists = connection.execute(
-            "SELECT id FROM users WHERE username = ?",
-            (username,)
-        ).fetchone()
-
-        if not exists:
-            connection.execute("""
-                INSERT INTO users (
-                    username,
-                    password_hash,
-                    role
-                )
-                VALUES (?, ?, ?)
-            """, (
-                username,
-                generate_password_hash(password),
-                role
-            ))
-
-        connection.commit()
-
+        local_users = [
+            dict(row) for row in connection.execute(
+                "SELECT id, username, password_hash, role, is_banned, "
+                "avatar, created_at FROM users ORDER BY id"
+            ).fetchall()
+        ]
+        local_tickets = [
+            dict(row) for row in connection.execute(
+                "SELECT id, user_id, category, description, status, "
+                "created_at, updated_at FROM support_tickets ORDER BY id"
+            ).fetchall()
+        ]
+        local_messages = [
+            dict(row) for row in connection.execute(
+                "SELECT id, ticket_id, user_id, sender_type, username, "
+                "message, created_at FROM support_messages ORDER BY id"
+            ).fetchall()
+        ]
     finally:
         connection.close()
+
+    if not local_users:
+        logging.info("No legacy SQLite users found; migration not needed.")
+        return
+
+    # ID сохраняются, чтобы действующие связи обращений не потерялись.
+    supabase_table_request("users", "POST", payload=local_users)
+
+    if local_tickets:
+        supabase_table_request(
+            "support_tickets",
+            "POST",
+            payload=local_tickets
+        )
+
+    if local_messages:
+        supabase_table_request(
+            "support_messages",
+            "POST",
+            payload=local_messages
+        )
+
+    # Важно: после вставки явных ID синхронизируем identity sequences.
+    supabase_rpc("ps4_store_sync_sequences")
+
+    logging.info(
+        "Legacy migration complete: users=%s tickets=%s messages=%s",
+        len(local_users),
+        len(local_tickets),
+        len(local_messages)
+    )
 
 
 # ==========================================
@@ -869,12 +995,18 @@ def current_user():
     if not user_id:
         return None
 
-    user = db().execute(
-        "SELECT * FROM users WHERE id = ?",
-        (user_id,)
-    ).fetchone()
+    try:
+        rows = supabase_table_request(
+            "users",
+            "GET",
+            f"select=*&id=eq.{int(user_id)}&limit=1"
+        )
+        user = rows[0] if rows else None
+    except Exception:
+        logging.exception("Failed to load current user from Supabase")
+        return None
 
-    if not user or user["is_banned"]:
+    if not user or bool(user.get("is_banned")):
         session.clear()
         return None
 
@@ -1155,37 +1287,27 @@ def register():
                 "Пароль должен содержать от 10 до 128 символов"
             )
 
-        exists = db().execute(
-            "SELECT id FROM users WHERE username = ?",
-            (username,)
-        ).fetchone()
-
+        exists = supabase_table_request(
+            "users",
+            "GET",
+            "select=id&username=eq." + quote(username, safe="") + "&limit=1"
+        )
         if exists:
-            return response_error(
-                "Этот ник уже занят",
-                409
-            )
+            return response_error("Этот ник уже занят", 409)
 
-        cursor = db().execute("""
-            INSERT INTO users (
-                username,
-                password_hash,
-                avatar
-            )
-            VALUES (?, ?, ?)
-        """, (
-            username,
-            generate_password_hash(password),
-            avatar
-        ))
+        rows = supabase_table_request(
+            "users",
+            "POST",
+            payload={
+                "username": username,
+                "password_hash": generate_password_hash(password),
+                "role": "user",
+                "is_banned": 0,
+                "avatar": avatar
+            }
+        )
 
-        db().commit()
-
-        user = db().execute(
-            "SELECT * FROM users WHERE id = ?",
-            (cursor.lastrowid,)
-        ).fetchone()
-
+        user = rows[0] if rows else None
         if not user:
             return response_error(
                 "Не удалось получить созданный аккаунт",
@@ -1207,27 +1329,11 @@ def register():
             "diagnostic_id": diag_id
         }), 201
 
-    except sqlite3.IntegrityError:
-        db().rollback()
-
-        diag_logger.exception(
-            "REGISTER_DATABASE_INTEGRITY_ERROR id=%s",
-            diag_id
-        )
-
-        return response_error(
-            "Не удалось создать аккаунт",
-            409
-        )
-
     except Exception:
-        db().rollback()
-
         diag_logger.exception(
             "REGISTER_UNEXPECTED_ERROR id=%s",
             diag_id
         )
-
         return response_error(
             "Внутренняя ошибка регистрации",
             500
@@ -1242,10 +1348,16 @@ def login():
     username = str(data.get("username", "")).strip()
     password = str(data.get("password", ""))
 
-    user = db().execute(
-        "SELECT * FROM users WHERE username = ?",
-        (username,)
-    ).fetchone()
+    try:
+        rows = supabase_table_request(
+            "users",
+            "GET",
+            "select=*&username=eq." + quote(username, safe="") + "&limit=1"
+        )
+        user = rows[0] if rows else None
+    except Exception:
+        logging.exception("Login lookup failed")
+        return response_error("Не удалось выполнить вход", 503)
 
     if not user or not check_password_hash(
         user["password_hash"],
@@ -1256,7 +1368,7 @@ def login():
             401
         )
 
-    if user["is_banned"]:
+    if bool(user.get("is_banned")):
         return response_error(
             "Этот аккаунт заблокирован",
             403
@@ -1429,17 +1541,18 @@ def delete_catalog(item_id):
 @app.route("/api/admin/users", methods=["GET"])
 @require_roles("owner", "admin")
 def admin_users():
-    rows = db().execute("""
-        SELECT * FROM users
-        ORDER BY id DESC
-    """).fetchall()
-
-    return jsonify({
-        "users": [
-            public_user(row)
-            for row in rows
-        ]
-    })
+    try:
+        rows = supabase_table_request(
+            "users",
+            "GET",
+            "select=*&order=id.desc"
+        )
+        return jsonify({
+            "users": [public_user(row) for row in rows]
+        })
+    except Exception:
+        logging.exception("Failed to load users from Supabase")
+        return response_error("Не удалось загрузить пользователей", 503)
 
 
 @app.route("/api/admin/users/<int:user_id>", methods=["PATCH"])
@@ -1451,34 +1564,32 @@ def update_user(user_id):
     if not isinstance(data, dict):
         return response_error("Некорректные данные")
 
-    target = db().execute(
-        "SELECT * FROM users WHERE id = ?",
-        (user_id,)
-    ).fetchone()
+    try:
+        rows = supabase_table_request(
+            "users",
+            "GET",
+            f"select=*&id=eq.{user_id}&limit=1"
+        )
+    except Exception:
+        logging.exception("Failed to load target user")
+        return response_error("Не удалось загрузить пользователя", 503)
 
+    target = rows[0] if rows else None
     if not target:
         return response_error("Пользователь не найден", 404)
 
     actor = g.current_user
 
     if target["role"] == "owner":
-        return response_error(
-            "Нельзя изменять владельца",
-            403
-        )
+        return response_error("Нельзя изменять владельца", 403)
 
-    if (
-        actor["role"] == "admin"
-        and target["role"] == "admin"
-    ):
+    if actor["role"] == "admin" and target["role"] == "admin":
         return response_error(
             "Администратор не может изменять другого администратора",
             403
         )
 
-    # Сначала проверяем все данные, ничего не изменяя в БД.
-    new_role = None
-    new_banned = None
+    update_data = {}
 
     if "role" in data:
         if actor["role"] != "owner":
@@ -1487,45 +1598,34 @@ def update_user(user_id):
                 403
             )
 
-        new_role = data["role"]
-
-        if new_role not in (
-            "user",
-            "admin",
-            "torrent_manager"
-        ):
+        if data["role"] not in ("user", "admin", "torrent_manager"):
             return response_error("Недопустимая роль")
+
+        update_data["role"] = data["role"]
 
     if "is_banned" in data:
         if not isinstance(data["is_banned"], bool):
             return response_error(
                 "is_banned должен иметь значение true или false"
             )
+        update_data["is_banned"] = int(data["is_banned"])
 
-        new_banned = int(data["is_banned"])
-
-    if new_role is None and new_banned is None:
+    if not update_data:
         return response_error("Нет данных для обновления")
 
-    if new_role is not None:
-        db().execute(
-            "UPDATE users SET role = ? WHERE id = ?",
-            (new_role, user_id)
+    try:
+        updated = supabase_table_request(
+            "users",
+            "PATCH",
+            f"id=eq.{user_id}",
+            update_data
         )
-
-    if new_banned is not None:
-        db().execute(
-            "UPDATE users SET is_banned = ? WHERE id = ?",
-            (new_banned, user_id)
-        )
-
-    db().commit()
-
-    return jsonify({"success": True})
-
-
-
-
+        if not updated:
+            return response_error("Пользователь не найден", 404)
+        return jsonify({"success": True})
+    except Exception:
+        logging.exception("Failed to update user in Supabase")
+        return response_error("Не удалось обновить пользователя", 503)
 
 
 # ==========================================
@@ -1862,26 +1962,16 @@ def support_categories():
 @app.route("/api/support/tickets", methods=["GET"])
 @require_login
 def support_tickets():
-    rows = db().execute("""
-        SELECT * FROM support_tickets
-        WHERE user_id = ?
-        ORDER BY id DESC
-    """, (g.current_user["id"],)).fetchall()
-
-    return jsonify({
-        "tickets": [
-            {
-                "id": row["id"],
-                "user_id": row["user_id"],
-                "category": row["category"],
-                "description": row["description"],
-                "status": row["status"],
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"]
-            }
-            for row in rows
-        ]
-    })
+    try:
+        rows = supabase_table_request(
+            "support_tickets",
+            "GET",
+            f"select=*&user_id=eq.{g.current_user['id']}&order=id.desc"
+        )
+        return jsonify({"tickets": rows})
+    except Exception:
+        logging.exception("Failed to load user support tickets")
+        return response_error("Не удалось загрузить обращения", 503)
 
 
 @app.route("/api/support/tickets", methods=["POST"])
@@ -1893,11 +1983,7 @@ def create_ticket():
     category = str(data.get("category", "")).strip()
     description = str(data.get("description", "")).strip()
 
-    allowed = [
-        item["value"]
-        for item in SUPPORT_CATEGORIES
-    ]
-
+    allowed = [item["value"] for item in SUPPORT_CATEGORIES]
     if category not in allowed:
         return response_error("Выбери корректную категорию")
 
@@ -1906,99 +1992,86 @@ def create_ticket():
             "Описание должно содержать от 10 до 2000 символов"
         )
 
-    cursor = db().execute("""
-        INSERT INTO support_tickets (
-            user_id, category, description
+    try:
+        created = supabase_table_request(
+            "support_tickets",
+            "POST",
+            payload={
+                "user_id": g.current_user["id"],
+                "category": category,
+                "description": description,
+                "status": "open"
+            }
         )
-        VALUES (?, ?, ?)
-    """, (
-        g.current_user["id"],
-        category,
-        description
-    ))
+        if not created:
+            raise RuntimeError("Supabase returned no ticket")
 
-    ticket_id = cursor.lastrowid
+        ticket = created[0]
+        ticket_id = ticket["id"]
 
-    db().execute("""
-        INSERT INTO support_messages (
-            ticket_id,
-            user_id,
-            sender_type,
-            username,
-            message
+        supabase_table_request(
+            "support_messages",
+            "POST",
+            payload={
+                "ticket_id": ticket_id,
+                "user_id": g.current_user["id"],
+                "sender_type": "user",
+                "username": g.current_user["username"],
+                "message": description
+            }
         )
-        VALUES (?, ?, 'user', ?, ?)
-    """, (
-        ticket_id,
-        g.current_user["id"],
-        g.current_user["username"],
-        description
-    ))
 
-    db().commit()
+        notify_owner(
+            "🔔 НОВОЕ ОБРАЩЕНИЕ ARTICSUPPORT!\n\n"
+            f"👤 Пользователь: {g.current_user['username']}\n"
+            f"📂 Категория: {category}\n"
+            f"📝 Сообщение:\n{description[:1500]}\n\n"
+            f"🎫 Обращение: #{ticket_id}",
+            ticket_id=ticket_id
+        )
 
-    notify_owner(
-        "🔔 НОВОЕ ОБРАЩЕНИЕ ARTICSUPPORT!\n\n"
-        f"👤 Пользователь: {g.current_user['username']}\n"
-        f"📂 Категория: {category}\n"
-        f"📝 Сообщение:\n{description[:1500]}\n\n"
-        f"🎫 Обращение: #{ticket_id}",
-        ticket_id=ticket_id
-    )
+        return jsonify({
+            "success": True,
+            "ticket": {
+                "id": ticket_id,
+                "user_id": g.current_user["id"],
+                "category": category,
+                "status": "open"
+            }
+        }), 201
 
-    return jsonify({
-        "success": True,
-        "ticket": {
-            "id": ticket_id,
-            "user_id": g.current_user["id"],
-            "category": category,
-            "status": "open"
-        }
-    }), 201
+    except Exception:
+        logging.exception("Failed to create support ticket")
+        return response_error("Не удалось создать обращение", 503)
 
 
 @app.route("/api/support/tickets/<int:ticket_id>", methods=["GET"])
 @require_login
 def get_ticket(ticket_id):
-    ticket = db().execute("""
-        SELECT * FROM support_tickets
-        WHERE id = ? AND user_id = ?
-    """, (
-        ticket_id,
-        g.current_user["id"]
-    )).fetchone()
+    try:
+        rows = supabase_table_request(
+            "support_tickets",
+            "GET",
+            f"select=*&id=eq.{ticket_id}"
+            f"&user_id=eq.{g.current_user['id']}&limit=1"
+        )
+        ticket = rows[0] if rows else None
 
-    if not ticket:
-        return response_error("Обращение не найдено", 404)
+        if not ticket:
+            return response_error("Обращение не найдено", 404)
 
-    messages = db().execute("""
-        SELECT * FROM support_messages
-        WHERE ticket_id = ?
-        ORDER BY id ASC
-    """, (ticket_id,)).fetchall()
+        messages = supabase_table_request(
+            "support_messages",
+            "GET",
+            f"select=*&ticket_id=eq.{ticket_id}&order=id.asc"
+        )
 
-    return jsonify({
-        "ticket": {
-            "id": ticket["id"],
-            "user_id": ticket["user_id"],
-            "category": ticket["category"],
-            "description": ticket["description"],
-            "status": ticket["status"],
-            "created_at": ticket["created_at"],
-            "updated_at": ticket["updated_at"],
-            "messages": [
-                {
-                    "id": m["id"],
-                    "user_id": m["user_id"],
-                    "username": m["username"],
-                    "sender_type": m["sender_type"],
-                    "message": m["message"],
-                    "created_at": m["created_at"]
-                }
-                for m in messages
-            ]
-        }
-    })
+        ticket["messages"] = messages
+        return jsonify({"ticket": ticket})
+
+    except Exception:
+        logging.exception("Failed to load support ticket")
+        return response_error("Не удалось загрузить обращение", 503)
 
 
 @app.route(
@@ -2008,61 +2081,61 @@ def get_ticket(ticket_id):
 @require_csrf
 @require_login
 def send_ticket_message(ticket_id):
-    ticket = db().execute("""
-        SELECT * FROM support_tickets
-        WHERE id = ? AND user_id = ?
-    """, (
-        ticket_id,
-        g.current_user["id"]
-    )).fetchone()
+    try:
+        rows = supabase_table_request(
+            "support_tickets",
+            "GET",
+            f"select=*&id=eq.{ticket_id}"
+            f"&user_id=eq.{g.current_user['id']}&limit=1"
+        )
+        ticket = rows[0] if rows else None
 
-    if not ticket:
-        return response_error("Обращение не найдено", 404)
+        if not ticket:
+            return response_error("Обращение не найдено", 404)
 
-    if ticket["status"] == "closed":
-        return response_error("Обращение закрыто", 403)
+        if ticket["status"] == "closed":
+            return response_error("Обращение закрыто", 403)
 
-    data = request.get_json(silent=True) or {}
-    message = str(data.get("message", "")).strip()
+        data = request.get_json(silent=True) or {}
+        message = str(data.get("message", "")).strip()
 
-    if not message or len(message) > 2000:
-        return response_error(
-            "Сообщение должно содержать от 1 до 2000 символов"
+        if not message or len(message) > 2000:
+            return response_error(
+                "Сообщение должно содержать от 1 до 2000 символов"
+            )
+
+        supabase_table_request(
+            "support_messages",
+            "POST",
+            payload={
+                "ticket_id": ticket_id,
+                "user_id": g.current_user["id"],
+                "sender_type": "user",
+                "username": g.current_user["username"],
+                "message": message
+            }
         )
 
-    db().execute("""
-        INSERT INTO support_messages (
-            ticket_id,
-            user_id,
-            sender_type,
-            username,
-            message
+        supabase_table_request(
+            "support_tickets",
+            "PATCH",
+            f"id=eq.{ticket_id}",
+            {"updated_at": utc_timestamp()}
         )
-        VALUES (?, ?, 'user', ?, ?)
-    """, (
-        ticket_id,
-        g.current_user["id"],
-        g.current_user["username"],
-        message
-    ))
 
-    db().execute("""
-        UPDATE support_tickets
-        SET updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-    """, (ticket_id,))
+        notify_owner(
+            "💬 НОВОЕ СООБЩЕНИЕ ARTICSUPPORT!\n\n"
+            f"👤 Пользователь: {g.current_user['username']}\n"
+            f"🎫 Обращение: #{ticket_id}\n\n"
+            f"📝 Сообщение:\n{message[:1500]}",
+            ticket_id=ticket_id
+        )
 
-    db().commit()
+        return jsonify({"success": True}), 201
 
-    notify_owner(
-        "💬 НОВОЕ СООБЩЕНИЕ ARTICSUPPORT!\n\n"
-        f"👤 Пользователь: {g.current_user['username']}\n"
-        f"🎫 Обращение: #{ticket_id}\n\n"
-        f"📝 Сообщение:\n{message[:1500]}",
-        ticket_id=ticket_id
-    )
-
-    return jsonify({"success": True}), 201
+    except Exception:
+        logging.exception("Failed to send support message")
+        return response_error("Не удалось отправить сообщение", 503)
 
 
 # ==========================================
@@ -2100,39 +2173,39 @@ def bot_tickets():
     if status not in ("open", "closed", "all"):
         return response_error("Invalid status")
 
-    if status == "all":
-        rows = db().execute("""
-            SELECT t.*, u.username
-            FROM support_tickets t
-            JOIN users u ON u.id = t.user_id
-            ORDER BY t.updated_at DESC
-            LIMIT 100
-        """).fetchall()
-    else:
-        rows = db().execute("""
-            SELECT t.*, u.username
-            FROM support_tickets t
-            JOIN users u ON u.id = t.user_id
-            WHERE t.status = ?
-            ORDER BY t.updated_at DESC
-            LIMIT 100
-        """, (status,)).fetchall()
+    try:
+        params = "select=*&order=updated_at.desc&limit=100"
+        if status != "all":
+            params += "&status=eq." + status
 
-    return jsonify({
-        "tickets": [
-            {
-                "id": r["id"],
-                "user_id": r["user_id"],
-                "username": r["username"],
-                "category": r["category"],
-                "description": r["description"],
-                "status": r["status"],
-                "created_at": r["created_at"],
-                "updated_at": r["updated_at"]
-            }
-            for r in rows
-        ]
-    })
+        rows = supabase_table_request(
+            "support_tickets",
+            "GET",
+            params
+        )
+
+        user_ids = sorted({
+            int(row["user_id"]) for row in rows if row.get("user_id") is not None
+        })
+        usernames = {}
+
+        if user_ids:
+            id_list = ",".join(str(value) for value in user_ids)
+            users = supabase_table_request(
+                "users",
+                "GET",
+                f"select=id,username&id=in.({id_list})"
+            )
+            usernames = {int(user["id"]): user["username"] for user in users}
+
+        for row in rows:
+            row["username"] = usernames.get(int(row["user_id"]), "Пользователь")
+
+        return jsonify({"tickets": rows})
+
+    except Exception:
+        logging.exception("Support bot failed to list tickets")
+        return response_error("Failed to load tickets", 503)
 
 
 @app.route(
@@ -2141,45 +2214,38 @@ def bot_tickets():
 )
 @require_support_key
 def bot_get_ticket(ticket_id):
-    ticket = db().execute("""
-        SELECT t.*, u.username
-        FROM support_tickets t
-        JOIN users u ON u.id = t.user_id
-        WHERE t.id = ?
-    """, (ticket_id,)).fetchone()
+    try:
+        rows = supabase_table_request(
+            "support_tickets",
+            "GET",
+            f"select=*&id=eq.{ticket_id}&limit=1"
+        )
+        ticket = rows[0] if rows else None
 
-    if not ticket:
-        return response_error("Ticket not found", 404)
+        if not ticket:
+            return response_error("Ticket not found", 404)
 
-    messages = db().execute("""
-        SELECT * FROM support_messages
-        WHERE ticket_id = ?
-        ORDER BY id ASC
-    """, (ticket_id,)).fetchall()
+        users = supabase_table_request(
+            "users",
+            "GET",
+            f"select=id,username&id=eq.{ticket['user_id']}&limit=1"
+        )
+        ticket["username"] = (
+            users[0]["username"] if users else "Пользователь"
+        )
 
-    return jsonify({
-        "ticket": {
-            "id": ticket["id"],
-            "user_id": ticket["user_id"],
-            "username": ticket["username"],
-            "category": ticket["category"],
-            "description": ticket["description"],
-            "status": ticket["status"],
-            "created_at": ticket["created_at"],
-            "updated_at": ticket["updated_at"],
-            "messages": [
-                {
-                    "id": m["id"],
-                    "user_id": m["user_id"],
-                    "username": m["username"],
-                    "sender_type": m["sender_type"],
-                    "message": m["message"],
-                    "created_at": m["created_at"]
-                }
-                for m in messages
-            ]
-        }
-    })
+        messages = supabase_table_request(
+            "support_messages",
+            "GET",
+            f"select=*&ticket_id=eq.{ticket_id}&order=id.asc"
+        )
+
+        ticket["messages"] = messages
+        return jsonify({"ticket": ticket})
+
+    except Exception:
+        logging.exception("Support bot failed to load ticket")
+        return response_error("Failed to load ticket", 503)
 
 
 @app.route(
@@ -2188,43 +2254,50 @@ def bot_get_ticket(ticket_id):
 )
 @require_support_key
 def bot_send_message(ticket_id):
-    ticket = db().execute(
-        "SELECT * FROM support_tickets WHERE id = ?",
-        (ticket_id,)
-    ).fetchone()
-
-    if not ticket:
-        return response_error("Ticket not found", 404)
-
-    if ticket["status"] == "closed":
-        return response_error("Ticket is closed", 403)
-
-    data = request.get_json(silent=True) or {}
-    message = str(data.get("message", "")).strip()
-
-    if not message or len(message) > 2000:
-        return response_error("Invalid message")
-
-    db().execute("""
-        INSERT INTO support_messages (
-            ticket_id,
-            user_id,
-            sender_type,
-            username,
-            message
+    try:
+        rows = supabase_table_request(
+            "support_tickets",
+            "GET",
+            f"select=id,status&id=eq.{ticket_id}&limit=1"
         )
-        VALUES (?, NULL, 'admin', 'Поддержка', ?)
-    """, (ticket_id, message))
+        ticket = rows[0] if rows else None
 
-    db().execute("""
-        UPDATE support_tickets
-        SET updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-    """, (ticket_id,))
+        if not ticket:
+            return response_error("Ticket not found", 404)
 
-    db().commit()
+        if ticket["status"] == "closed":
+            return response_error("Ticket is closed", 403)
 
-    return jsonify({"success": True}), 201
+        data = request.get_json(silent=True) or {}
+        message = str(data.get("message", "")).strip()
+
+        if not message or len(message) > 2000:
+            return response_error("Invalid message")
+
+        supabase_table_request(
+            "support_messages",
+            "POST",
+            payload={
+                "ticket_id": ticket_id,
+                "user_id": None,
+                "sender_type": "admin",
+                "username": "Поддержка",
+                "message": message
+            }
+        )
+
+        supabase_table_request(
+            "support_tickets",
+            "PATCH",
+            f"id=eq.{ticket_id}",
+            {"updated_at": utc_timestamp()}
+        )
+
+        return jsonify({"success": True}), 201
+
+    except Exception:
+        logging.exception("Support bot failed to send message")
+        return response_error("Failed to send message", 503)
 
 
 @app.route(
@@ -2239,19 +2312,25 @@ def bot_update_ticket(ticket_id):
     if status not in ("open", "closed"):
         return response_error("Invalid status")
 
-    cursor = db().execute("""
-        UPDATE support_tickets
-        SET status = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-    """, (status, ticket_id))
+    try:
+        rows = supabase_table_request(
+            "support_tickets",
+            "PATCH",
+            f"id=eq.{ticket_id}",
+            {
+                "status": status,
+                "updated_at": utc_timestamp()
+            }
+        )
 
-    db().commit()
+        if not rows:
+            return response_error("Ticket not found", 404)
 
-    if cursor.rowcount == 0:
-        return response_error("Ticket not found", 404)
+        return jsonify({"success": True})
 
-    return jsonify({"success": True})
+    except Exception:
+        logging.exception("Support bot failed to update ticket")
+        return response_error("Failed to update ticket", 503)
 
 
 # ==========================================
@@ -2279,6 +2358,7 @@ def health():
 
 init_db()
 seed_catalog()
+migrate_sqlite_accounts_and_support()
 
 create_bootstrap_user(
     "OWNER_USERNAME",
